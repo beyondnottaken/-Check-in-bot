@@ -1,5 +1,5 @@
 # MIT License — Copyright (c) 2026 CrazyBeyond
-# Standalone Customizable Discord Roster Bot
+# Standalone Customizable Discord Roster Bot (With API Role Resolution & Diagnostics)
 
 import asyncio
 import os
@@ -167,6 +167,26 @@ class RosterBot(commands.Bot):
         ) WITHOUT ROWID""")
         self.db.commit()
 
+    async def resolve_role(self, guild: discord.Guild, role_id: Any) -> Optional[discord.Role]:
+        """Checks cache first, then fetches live roles from Discord API on a cache miss."""
+        try:
+            rid = int(role_id)
+        except (TypeError, ValueError):
+            return None
+        if rid <= 0:
+            return None
+        role = guild.get_role(rid)
+        if role is not None:
+            return role
+        try:
+            fetched = await guild.fetch_roles()
+            for r in fetched:
+                if r.id == rid:
+                    return r
+        except discord.HTTPException:
+            pass
+        return None
+
     def get_cfg(self, guild_id: int) -> Dict[str, Any]:
         row = self.db.execute(
             "SELECT panel_title, panel_desc, panel_color, panel_image, panel_thumbnail, log_channel_id "
@@ -199,17 +219,18 @@ class RosterBot(commands.Bot):
         ).fetchall()
         out = []
         for lid, name, rid, mslots, dur, em, req_rid, sa, sorder in rows:
-            role = guild.get_role(rid)
+            rid_int = int(rid) if str(rid).isdigit() else 0
+            role = guild.get_role(rid_int) if rid_int else None
             out.append({
                 "list_id": lid,
                 "name": name,
-                "role_id": rid,
-                "role_name": role.name if role else f"Missing ({rid})",
+                "role_id": rid_int,
+                "role_name": role.name if role else f"ID {rid_int}",
                 "max_slots": mslots,
                 "duration_seconds": dur,
                 "duration_fmt": format_duration(dur),
                 "emoji": em or "📋",
-                "required_role_id": req_rid or 0,
+                "required_role_id": int(req_rid or 0),
                 "self_assign": int(sa),
                 "sort_order": int(sorder),
             })
@@ -315,9 +336,12 @@ class RosterBot(commands.Bot):
         if not row:
             return False, "❌ That Roster list no longer exists."
         name, rid, mslots, default_dur = row
-        role = guild.get_role(rid)
+        role = await self.resolve_role(guild, rid)
         if not role:
-            return False, f"❌ The Discord role linked to **{name}** was deleted."
+            return False, (
+                f"❌ Role ID `{rid}` linked to **{name}** was not found in this server. "
+                f"Run `/roster_list_edit` and re-select the role to relink it."
+            )
 
         now = int(time.time())
         existing = self.db.execute(
@@ -334,10 +358,12 @@ class RosterBot(commands.Bot):
         dur = default_dur if duration_override is None else duration_override
         exp = 0 if dur <= 0 else (now + dur)
         try:
-            if role not in member.roles:
+            if not any(r.id == role.id for r in member.roles):
                 await member.add_roles(role, reason=f"Roster ({name}) — {actor}")
         except discord.Forbidden:
-            return False, f"❌ Move **{guild.me.display_name}**'s role above {role.mention} in Server Settings → Roles."
+            return False, f"❌ Missing permission: move **{guild.me.display_name}**'s role above {role.mention} in Server Settings → Roles and ensure Manage Roles is enabled."
+        except discord.HTTPException as exc:
+            return False, f"❌ Discord error while assigning {role.mention}: `{exc}`"
 
         self.db.execute(
             "INSERT OR REPLACE INTO roster_entries (guild_id, list_id, user_id, assigned_at, expires_at, note) "
@@ -364,9 +390,9 @@ class RosterBot(commands.Bot):
         if not row:
             return False, "❌ That Roster list no longer exists."
         name, rid = row
-        role = guild.get_role(rid)
+        role = await self.resolve_role(guild, rid)
         member = guild.get_member(user_id)
-        if member and role and role in member.roles:
+        if member and role and any(r.id == role.id for r in member.roles):
             try:
                 await member.remove_roles(role, reason=f"Roster ({name}) — {actor}")
             except discord.HTTPException:
@@ -404,8 +430,8 @@ class RosterBot(commands.Bot):
             if guild and row:
                 name, rid = row
                 member = guild.get_member(uid)
-                role = guild.get_role(rid)
-                if member and role and role in member.roles:
+                role = await self.resolve_role(guild, rid)
+                if member and role and any(r.id == role.id for r in member.roles):
                     try:
                         await member.remove_roles(role, reason=f"Roster timer expired ({name})")
                     except discord.HTTPException:
@@ -486,16 +512,17 @@ async def on_interaction(interaction: discord.Interaction):
         raw = cid.split(":", 1)[1]
         if not raw.isdigit():
             return
+        await interaction.response.defer(ephemeral=True)
         list_id = int(raw)
         row = bot.db.execute(
             "SELECT name, required_role_id, self_assign FROM roster_lists WHERE list_id=? AND guild_id=?",
             (list_id, guild.id),
         ).fetchone()
         if not row:
-            return await interaction.response.send_message("❌ That Roster list was deleted.", ephemeral=True)
+            return await interaction.followup.send("❌ That Roster list was deleted.", ephemeral=True)
         name, req_rid, self_assign = row
         if not self_assign:
-            return await interaction.response.send_message(f"🔒 **{name}** is Staff-Assigned only.", ephemeral=True)
+            return await interaction.followup.send(f"🔒 **{name}** is Staff-Assigned only.", ephemeral=True)
 
         now = int(time.time())
         already = bot.db.execute(
@@ -506,17 +533,21 @@ async def on_interaction(interaction: discord.Interaction):
         if already:
             _, msg = await bot.remove_from_list(guild, list_id, member.id, "Self-Removed")
         else:
-            if req_rid and not any(r.id == req_rid for r in member.roles):
-                return await interaction.response.send_message(
+            if req_rid and not any(r.id == int(req_rid) for r in member.roles):
+                return await interaction.followup.send(
                     f"❌ You must have the <@&{req_rid}> role to claim **{name}**.",
                     ephemeral=True,
                 )
             _, msg = await bot.add_to_list(guild, list_id, member, None, "", "Self-Claimed")
 
-        await interaction.response.edit_message(
-            embed=bot.build_embed(guild),
-            view=RosterPanelView(bot.get_lists(guild)),
-        )
+        if interaction.message:
+            try:
+                await interaction.message.edit(
+                    embed=bot.build_embed(guild),
+                    view=RosterPanelView(bot.get_lists(guild)),
+                )
+            except discord.HTTPException:
+                pass
         await interaction.followup.send(msg, ephemeral=True)
 
 
@@ -557,6 +588,28 @@ async def sync_cmd(ctx: commands.Context):
 @bot.hybrid_command(name="roster", description="View the live customizable Roster & interactive buttons")
 async def roster_cmd(ctx: commands.Context):
     await ctx.send(embed=bot.build_embed(ctx.guild), view=RosterPanelView(bot.get_lists(ctx.guild)))
+
+
+@bot.hybrid_command(name="roster_debug", description="Admin: Inspect linked Role IDs and bot permissions for all lists")
+@commands.has_permissions(administrator=True)
+async def roster_debug(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+    lists = bot.get_lists(ctx.guild)
+    if not lists:
+        return await ctx.send("No Roster lists exist yet. Run `/roster_list_create` first.", ephemeral=True)
+    lines = []
+    bot_top = ctx.guild.me.top_role
+    for lst in lists:
+        role = await bot.resolve_role(ctx.guild, lst["role_id"])
+        if not role:
+            status = f"❌ Missing (Stored ID: `{lst['role_id']}` — relink with `/roster_list_edit`)"
+        elif role >= bot_top:
+            status = f"⚠️ Found {role.mention}, but it is ABOVE or EQUAL to bot's top role ({bot_top.mention})"
+        else:
+            status = f"✅ Ready ({role.mention} • ID: `{role.id}`)"
+        lines.append(f"**{lst['name']}** (`#{lst['list_id']}`): {status}")
+    embed = discord.Embed(title="🔧 Roster Role Diagnostics", description="\n".join(lines), color=discord.Color.blurple())
+    await ctx.send(embed=embed, ephemeral=True)
 
 
 @bot.hybrid_command(name="roster_panel", description="Post an auto-updating Roster Panel embed in a channel")
@@ -621,11 +674,11 @@ async def roster_list_create(
         (
             ctx.guild.id,
             name.strip()[:40],
-            role.id,
+            int(role.id),
             max(1, min(100, max_slots)),
             dur_sec,
             emoji.strip()[:32] or "📋",
-            required_role.id if required_role else 0,
+            int(required_role.id) if required_role else 0,
             1 if self_assign else 0,
             sort_order,
         ),
@@ -633,7 +686,7 @@ async def roster_list_create(
     bot.db.commit()
     await bot.refresh_panels(ctx.guild)
     await ctx.send(
-        f"✅ Created **{name}** linked to {role.mention} (`{max_slots}` slots • `{format_duration(dur_sec)}` • {'Self-Assign' if self_assign else 'Staff Only'})."
+        f"✅ Created **{name}** linked to {role.mention} (`ID: {role.id}` • `{max_slots}` slots • `{format_duration(dur_sec)}` • {'Self-Assign' if self_assign else 'Staff Only'})."
     )
 
 
@@ -662,11 +715,11 @@ async def roster_list_edit(
         "UPDATE roster_lists SET name=?, role_id=?, max_slots=?, duration_seconds=?, emoji=?, required_role_id=?, self_assign=?, sort_order=? WHERE list_id=?",
         (
             new_name.strip()[:40] if new_name else old_name,
-            role.id if role else old_rid,
+            int(role.id) if role else int(old_rid),
             max(1, min(100, max_slots)) if max_slots is not None else old_max,
             parse_duration(duration, old_dur) if duration is not None else old_dur,
             emoji.strip()[:32] if emoji else old_em,
-            required_role.id if required_role else old_req,
+            int(required_role.id) if required_role else int(old_req),
             (1 if self_assign else 0) if self_assign is not None else old_sa,
             sort_order if sort_order is not None else old_ord,
             int(list_name),
@@ -703,9 +756,10 @@ async def roster_add(
 ):
     if not list_name.isdigit():
         return await interaction.response.send_message("❌ Pick a valid list.", ephemeral=True)
+    await interaction.response.defer()
     dur_override = parse_duration(duration) if duration is not None else None
     _, msg = await bot.add_to_list(interaction.guild, int(list_name), member, dur_override, note, f"Added by {interaction.user}")
-    await interaction.response.send_message(msg)
+    await interaction.followup.send(msg)
 
 
 @app_commands.command(name="roster_remove", description="Admin: Remove a member from a Roster list")
@@ -714,8 +768,9 @@ async def roster_add(
 async def roster_remove(interaction: discord.Interaction, member: discord.Member, list_name: str):
     if not list_name.isdigit():
         return await interaction.response.send_message("❌ Pick a valid list.", ephemeral=True)
+    await interaction.response.defer()
     _, msg = await bot.remove_from_list(interaction.guild, int(list_name), member.id, f"Removed by {interaction.user}")
-    await interaction.response.send_message(msg)
+    await interaction.followup.send(msg)
 
 
 @app_commands.command(name="roster_note", description="Admin: Set or clear a tag/note next to a member on a Roster list")
@@ -742,11 +797,12 @@ async def roster_note(interaction: discord.Interaction, member: discord.Member, 
 async def roster_clear(interaction: discord.Interaction, list_name: str):
     if not list_name.isdigit():
         return await interaction.response.send_message("❌ Pick a valid list.", ephemeral=True)
+    await interaction.response.defer()
     lid = int(list_name)
     rows = bot.db.execute("SELECT user_id FROM roster_entries WHERE guild_id=? AND list_id=?", (interaction.guild.id, lid)).fetchall()
     for (uid,) in rows:
         await bot.remove_from_list(interaction.guild, lid, uid, f"Cleared by {interaction.user}")
-    await interaction.response.send_message(f"🧹 Cleared **{len(rows)}** member(s) from the list.")
+    await interaction.followup.send(f"🧹 Cleared **{len(rows)}** member(s) from the list.")
 
 
 for _cmd in (roster_list_edit, roster_list_delete, roster_add, roster_remove, roster_note, roster_clear):
